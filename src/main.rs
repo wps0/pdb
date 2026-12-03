@@ -1,10 +1,8 @@
-use std::{
-    fs::{OpenOptions},
-    io::{Error, ErrorKind, Write},
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-};
+use std::fs::OpenOptions;
+use std::io::{Error, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
 
 use rand::RngExt;
 
@@ -69,6 +67,14 @@ enum Command {
         /// Ending index in the part.
         #[arg(long)]
         to: Option<usize>,
+    },
+    /// Starts the database.
+    Run {
+        #[arg(long, default_value = "0.0.0.0")]
+        address: std::net::IpAddr,
+
+        #[arg(long, default_value_t = 2115)]
+        port: u16,
     },
 }
 
@@ -193,7 +199,7 @@ fn stats(path: &Path) -> std::io::Result<()> {
                     binary_entropy(p)
                 );
             }
-                        ColumnType::VarChar => {
+            ColumnType::VarChar => {
                 let total: u64 = ascii[col].iter().sum();
                 println!("column {col} (varchar): ASCII characters = {total}");
                 for (b, &count) in ascii[col].iter().enumerate() {
@@ -306,7 +312,8 @@ fn read(
     Ok(())
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args = Args::parse();
     let result = match args.command {
         Command::Create { path, schema } => create(&path, &schema),
@@ -320,8 +327,9 @@ fn main() -> ExitCode {
             path,
             from,
             to,
-            part
+            part,
         } => read(&path, from, to, part),
+        Command::Run { address, port } => pdb::http::serve(address, port).await,
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
