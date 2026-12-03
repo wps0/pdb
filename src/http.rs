@@ -7,11 +7,16 @@ pub async fn serve(
     address: std::net::IpAddr,
     port: u16,
 ) -> Result<(), std::io::Error> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pdb=debug,tower_http=debug".into()),
+        )
+        .init();
     let service = setup_http_service();
 
-    let listener = tokio::net::TcpListener::bind((address, port))
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind((address, port)).await?;
+    tracing::info!("listening on {}", listener.local_addr()?);
     axum::serve(listener, service).await
 }
 
@@ -31,8 +36,8 @@ fn setup_http_service() -> Router {
         .route("/system/info", get(handle_system_info_get))
         .layer(
             tower::ServiceBuilder::new()
-                .layer(tower_http::catch_panic::CatchPanicLayer::new())
-                .layer(tower_http::trace::TraceLayer::new_for_http()),
+                .layer(tower_http::trace::TraceLayer::new_for_http())
+                .layer(tower_http::catch_panic::CatchPanicLayer::new()),
         )
 }
 
