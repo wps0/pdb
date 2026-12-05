@@ -35,10 +35,6 @@ impl AtomicFile {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub async fn read(&self) -> std::io::Result<Vec<u8>> {
         tokio::fs::read(&self.path).await
     }
@@ -65,9 +61,6 @@ impl<M: Message + Default> ProtoFile<M> {
             file: AtomicFile::new(path.to_path_buf()).await?,
             _phantom_m: PhantomData,
         })
-    }
-    pub fn path(&self) -> &Path {
-        self.file.path()
     }
     pub async fn read(&self) -> std::io::Result<M> {
         let contents = self.file.read().await?;
