@@ -75,6 +75,9 @@ enum Command {
 
         #[arg(long, default_value_t = 2115)]
         port: u16,
+
+        #[arg(long, default_value = "/tmp/pdb_data")]
+        data_dir: PathBuf,
     },
 }
 
@@ -315,24 +318,30 @@ fn read(
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    let result = match args.command {
-        Command::Create { path, schema } => create(&path, &schema),
-        Command::Stats { path } => stats(&path),
+    let result: pdb::errors::Result<()> = match args.command {
+        Command::Create { path, schema } => {
+            create(&path, &schema).map_err(Into::into)
+        }
+        Command::Stats { path } => stats(&path).map_err(Into::into),
         Command::Generate {
             path,
             rows,
             true_probability,
-        } => generate(&path, rows, true_probability),
+        } => generate(&path, rows, true_probability).map_err(Into::into),
         Command::Read {
             path,
             from,
             to,
             part,
-        } => read(&path, from, to, part),
-        Command::Run { address, port } => pdb::http::serve(address, port).await,
+        } => read(&path, from, to, part).map_err(Into::into),
+        Command::Run {
+            address,
+            port,
+            data_dir,
+        } => pdb::http::serve(address, port, &data_dir).await,
     };
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        eprintln!("Error: {e:?}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

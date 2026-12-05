@@ -17,17 +17,13 @@ impl Database {
     }
 
     pub async fn create_table(
-        &mut self,
+        &self,
         name: String,
         columns: Vec<pdb_proto::Column>,
     ) -> errors::Result<metastore::TableReference> {
         self.metastore
             .tables
-            .create_table(metastore::Table::try_from(pdb_proto::TableMeta {
-                id: uuid::Uuid::new_v4().as_bytes().to_vec(),
-                name,
-                columns,
-            })?)
+            .create_table(metastore::Table::new(name, columns)?)
             .await
     }
 }

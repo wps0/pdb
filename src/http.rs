@@ -1,26 +1,166 @@
-use axum::Router;
-use axum::extract::Path;
+use std::sync::Arc;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use errors::DatabaseError;
+use serde::{Deserialize, Serialize};
+
+use crate::errors;
+use crate::service::Database;
+
+#[derive(Serialize)]
+struct ErrorDto {
+    message: String,
+}
+
+#[derive(Serialize)]
+struct MultipleProblemsErrorDto {
+    problems: Vec<ProblemDto>,
+}
+
+#[derive(Serialize)]
+struct ProblemDto {
+    error: String,
+}
+
+impl IntoResponse for errors::DatabaseError {
+    fn into_response(self) -> Response {
+        match self {
+            DatabaseError::TableNotFound { name } => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorDto {
+                    message: format!("table '{name}' not found"),
+                }),
+            )
+                .into_response(),
+            DatabaseError::TableAlreadyExists { name } => (
+                StatusCode::BAD_REQUEST,
+                Json(MultipleProblemsErrorDto {
+                    problems: vec![ProblemDto {
+                        error: format!("table '{name}' already exists"),
+                    }],
+                }),
+            )
+                .into_response(),
+            DatabaseError::InvalidTableSchema { reason } => (
+                StatusCode::BAD_REQUEST,
+                Json(MultipleProblemsErrorDto {
+                    problems: vec![ProblemDto { error: reason }],
+                }),
+            )
+                .into_response(),
+            err @ (DatabaseError::InvalidData { .. }
+            | DatabaseError::IoError { .. }) => {
+                tracing::error!("internal error: {err:?}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorDto {
+                        message: "internal server error".into(),
+                    }),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TableSchemaDto {
+    name: String,
+    columns: Vec<ColumnDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ColumnDto {
+    name: String,
+    #[serde(rename = "type")]
+    col_type: ColumnTypeDto,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ColumnTypeDto {
+    Int64,
+    Varchar,
+    #[serde(alias = "BOOLEAN")]
+    Bool,
+}
+
+impl From<ColumnDto> for crate::pdb_proto::Column {
+    fn from(c: ColumnDto) -> Self {
+        let t = match c.col_type {
+            ColumnTypeDto::Int64 => crate::pdb_proto::column::Type::Int64,
+            ColumnTypeDto::Varchar => crate::pdb_proto::column::Type::Varchar,
+            ColumnTypeDto::Bool => crate::pdb_proto::column::Type::Bool,
+        };
+        Self {
+            name: c.name,
+            r#type: t as i32,
+        }
+    }
+}
+
+struct ApiJson<T>(T);
+
+struct ApiJsonRejection(JsonRejection);
+
+impl IntoResponse for ApiJsonRejection {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(MultipleProblemsErrorDto {
+                problems: vec![ProblemDto {
+                    error: self.0.body_text(),
+                }],
+            }),
+        )
+            .into_response()
+    }
+}
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    S: Send + Sync,
+{
+    type Rejection = ApiJsonRejection;
+
+    async fn from_request(
+        req: axum::extract::Request,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(v)| Self(v))
+            .map_err(ApiJsonRejection)
+    }
+}
 
 pub async fn serve(
     address: std::net::IpAddr,
     port: u16,
-) -> Result<(), std::io::Error> {
+    data_dir: &std::path::Path,
+) -> errors::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "pdb=debug,tower_http=debug".into()),
         )
         .init();
-    let service = setup_http_service();
+    let db = Arc::new(Database::new(data_dir).await?);
+    let http_service = setup_http_service(db);
 
     let listener = tokio::net::TcpListener::bind((address, port)).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, service).await
+    axum::serve(listener, http_service).await?;
+    Ok(())
 }
 
-fn setup_http_service() -> Router {
+fn setup_http_service(state: Arc<Database>) -> Router {
     Router::new()
         .route("/tables", get(handle_tables_get))
         .route(
@@ -39,44 +179,65 @@ fn setup_http_service() -> Router {
                 .layer(tower_http::trace::TraceLayer::new_for_http())
                 .layer(tower_http::catch_panic::CatchPanicLayer::new()),
         )
+        .with_state(state)
 }
 
-async fn handle_tables_get() -> StatusCode {
+async fn handle_tables_get(State(db): State<Arc<Database>>) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_table_get(Path(table_id): Path<String>) -> StatusCode {
+async fn handle_table_get(
+    State(db): State<Arc<Database>>,
+    Path(table_id): Path<String>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_table_delete(Path(table_id): Path<String>) -> StatusCode {
+async fn handle_table_delete(
+    State(db): State<Arc<Database>>,
+    Path(table_id): Path<String>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_table_put() -> StatusCode {
+async fn handle_table_put(
+    State(db): State<Arc<Database>>,
+    ApiJson(req): ApiJson<TableSchemaDto>,
+) -> errors::Result<Json<String>> {
+    let cols = req.columns.into_iter().map(Into::into).collect();
+    let table = db.create_table(req.name, cols).await?;
+    Ok(Json(table.id().to_string()))
+}
+
+async fn handle_queries_get(State(db): State<Arc<Database>>) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_queries_get() -> StatusCode {
+async fn handle_query_get(
+    State(db): State<Arc<Database>>,
+    Path(query_id): Path<String>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_query_get(Path(query_id): Path<String>) -> StatusCode {
+async fn handle_query_post(State(db): State<Arc<Database>>) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_query_post() -> StatusCode {
+async fn handle_result_get(
+    State(db): State<Arc<Database>>,
+    Path(query_id): Path<String>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_result_get(Path(query_id): Path<String>) -> StatusCode {
+async fn handle_error_get(
+    State(db): State<Arc<Database>>,
+    Path(query_id): Path<String>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_error_get(Path(query_id): Path<String>) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
-}
-
-async fn handle_system_info_get() -> StatusCode {
+async fn handle_system_info_get(State(db): State<Arc<Database>>) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }

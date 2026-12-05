@@ -8,8 +8,8 @@ arc-swap = "1.9.5"
 axum = "0.8.9"
 clap = { version = "4.6.7", features = ["derive"] }
 prost = "0.14.6"
-prost-types = "0.14.6"
 rand = "0.10.3"
+serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = [
     "fs",
     "io-util",

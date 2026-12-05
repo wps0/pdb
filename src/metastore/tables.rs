@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -19,6 +19,39 @@ pub struct Table {
 }
 
 impl Table {
+    pub fn new(
+        name: String,
+        columns: Vec<pdb_proto::Column>,
+    ) -> errors::Result<Self> {
+        if name.trim().is_empty() || columns.is_empty() {
+            return Err(DatabaseError::InvalidTableSchema {
+                reason: "table name and columns must not be empty".into(),
+            });
+        }
+
+        let mut seen = HashSet::with_capacity(columns.len());
+        for col in &columns {
+            if col.name.trim().is_empty() || !seen.insert(col.name.as_str()) {
+                return Err(DatabaseError::InvalidTableSchema {
+                    reason: format!(
+                        "invalid or duplicate column '{}'",
+                        col.name
+                    ),
+                });
+            }
+        }
+
+        let id = Uuid::new_v4();
+        Ok(Self {
+            meta: pdb_proto::TableMeta {
+                id: id.as_bytes().to_vec(),
+                name,
+                columns,
+            },
+            id,
+        })
+    }
+
     pub fn id(&self) -> Uuid {
         self.id
     }
@@ -29,43 +62,6 @@ impl Table {
 
     pub fn columns(&self) -> &[pdb_proto::Column] {
         &self.meta.columns
-    }
-
-    pub fn validate(&self) -> errors::Result<()> {
-        if self.name().trim().is_empty() {
-            return Err(DatabaseError::InvalidTableSchema {
-                reason: "table name cannot be empty".into(),
-            });
-        }
-        if self.columns().is_empty() {
-            return Err(DatabaseError::InvalidTableSchema {
-                reason: "table must have at least one column".into(),
-            });
-        }
-
-        let mut seen = HashSet::with_capacity(self.columns().len());
-        for col in self.columns() {
-            if col.name.trim().is_empty() {
-                return Err(DatabaseError::InvalidTableSchema {
-                    reason: "column name cannot be empty".into(),
-                });
-            }
-            if !seen.insert(col.name.as_str()) {
-                return Err(DatabaseError::InvalidTableSchema {
-                    reason: format!("duplicate column name '{}'", col.name),
-                });
-            }
-            if col.r#type() == pdb_proto::column::Type::Unspecified {
-                return Err(DatabaseError::InvalidTableSchema {
-                    reason: format!(
-                        "invalid column type for column '{}'",
-                        col.name
-                    ),
-                });
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -158,12 +154,7 @@ impl TableRegistry {
         self.state.load().by_id.get(id).cloned()
     }
 
-    pub async fn create_table(
-        &mut self,
-        table: Table,
-    ) -> Result<TableReference> {
-        table.validate()?;
-
+    pub async fn create_table(&self, table: Table) -> Result<TableReference> {
         let file = self.write_lock.lock().await;
         let state = self.state.load_full();
 
@@ -179,7 +170,7 @@ impl TableRegistry {
     }
 
     pub async fn delete_table(
-        &mut self,
+        &self,
         table: TableReference,
     ) -> errors::Result<()> {
         let file = self.write_lock.lock().await;
