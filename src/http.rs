@@ -81,6 +81,44 @@ struct ColumnDto {
     col_type: ColumnTypeDto,
 }
 
+impl TryFrom<&crate::pdb_proto::Column> for ColumnDto {
+    type Error = DatabaseError;
+
+    fn try_from(c: &crate::pdb_proto::Column) -> errors::Result<Self> {
+        use crate::pdb_proto::column::Type;
+        let col_type = match c.r#type() {
+            Type::Int64 => ColumnTypeDto::Int64,
+            Type::Varchar => ColumnTypeDto::Varchar,
+            Type::Bool => ColumnTypeDto::Bool,
+            Type::Unspecified => {
+                return Err(DatabaseError::InvalidData {
+                    reason: format!("unspecified type on column '{}'", c.name),
+                });
+            }
+        };
+        Ok(Self {
+            name: c.name.clone(),
+            col_type,
+        })
+    }
+}
+
+impl TryFrom<&crate::metastore::Table> for TableSchemaDto {
+    type Error = DatabaseError;
+
+    fn try_from(table: &crate::metastore::Table) -> errors::Result<Self> {
+        let columns = table
+            .columns()
+            .iter()
+            .map(ColumnDto::try_from)
+            .collect::<errors::Result<_>>()?;
+        Ok(Self {
+            name: table.name().to_owned(),
+            columns,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum ColumnTypeDto {
@@ -100,6 +138,22 @@ impl From<ColumnDto> for crate::pdb_proto::Column {
         Self {
             name: c.name,
             r#type: t as i32,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ShallowTableDto {
+    #[serde(rename = "tableId")]
+    table_id: String,
+    name: String,
+}
+
+impl From<&crate::metastore::Table> for ShallowTableDto {
+    fn from(table: &crate::metastore::Table) -> Self {
+        Self {
+            table_id: table.id().to_string(),
+            name: table.name().to_owned(),
         }
     }
 }
@@ -182,31 +236,52 @@ fn setup_http_service(state: Arc<Database>) -> Router {
         .with_state(state)
 }
 
-async fn handle_tables_get(State(db): State<Arc<Database>>) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+async fn handle_tables_get(
+    State(db): State<Arc<Database>>,
+) -> Json<Vec<ShallowTableDto>> {
+    Json(
+        db.metastore
+            .tables
+            .list_tables()
+            .iter()
+            .map(|t| ShallowTableDto::from(&**t))
+            .collect(),
+    )
 }
 
 async fn handle_table_get(
     State(db): State<Arc<Database>>,
     Path(table_id): Path<String>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+) -> errors::Result<Json<TableSchemaDto>> {
+    let id = uuid::Uuid::parse_str(&table_id)
+        .map_err(|_| DatabaseError::TableNotFound { name: table_id })?;
+    let table = db.get_table_by_id(id)?;
+    Ok(Json(TableSchemaDto::try_from(&*table)?))
 }
 
 async fn handle_table_delete(
     State(db): State<Arc<Database>>,
     Path(table_id): Path<String>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+) -> errors::Result<StatusCode> {
+    let id = uuid::Uuid::parse_str(&table_id)
+        .map_err(|_| errors::DatabaseError::TableNotFound { name: table_id })?;
+    db.delete_table(db.get_table_by_id(id)?).await?;
+    Ok(StatusCode::OK)
 }
 
 async fn handle_table_put(
     State(db): State<Arc<Database>>,
     ApiJson(req): ApiJson<TableSchemaDto>,
 ) -> errors::Result<Json<String>> {
-    let cols = req.columns.into_iter().map(Into::into).collect();
-    let table = db.create_table(req.name, cols).await?;
-    Ok(Json(table.id().to_string()))
+    Ok(Json(
+        db.create_table(
+            req.name,
+            req.columns.into_iter().map(Into::into).collect(),
+        )
+        .await?
+        .id()
+        .to_string(),
+    ))
 }
 
 async fn handle_queries_get(State(db): State<Arc<Database>>) -> StatusCode {
@@ -238,6 +313,22 @@ async fn handle_error_get(
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_system_info_get(State(db): State<Arc<Database>>) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+#[derive(Serialize)]
+struct SystemInfoDto {
+    #[serde(rename = "interfaceVersion")]
+    interface_version: &'static str,
+    version: &'static str,
+    author: &'static str,
+    uptime: i64,
+}
+
+async fn handle_system_info_get(
+    State(db): State<Arc<Database>>,
+) -> Json<SystemInfoDto> {
+    Json(SystemInfoDto {
+        interface_version: "2.1.0",
+        version: env!("CARGO_PKG_VERSION"),
+        author: "Piotr Wieczorek (448541)",
+        uptime: db.started_at.elapsed().as_secs() as i64,
+    })
 }

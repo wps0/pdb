@@ -26,4 +26,24 @@ impl Database {
             .create_table(metastore::Table::new(name, columns)?)
             .await
     }
+
+    // TODO: maybe make get_table_by_id return the result
+    pub fn get_table_by_id(
+        &self,
+        id: uuid::Uuid,
+    ) -> errors::Result<metastore::TableReference> {
+        match self.metastore.tables.get_table_by_id(&id) {
+            Some(table) => Ok(table),
+            None => Err(errors::DatabaseError::TableNotFound {
+                name: id.to_string(),
+            }),
+        }
+    }
+
+    pub async fn delete_table(
+        &self,
+        table: metastore::TableReference,
+    ) -> errors::Result<()> {
+        self.metastore.tables.delete_table(table).await
+    }
 }

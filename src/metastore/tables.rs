@@ -146,6 +146,10 @@ impl TableRegistry {
         Ok(())
     }
 
+    pub fn list_tables(&self) -> Vec<TableReference> {
+        self.state.load().by_id.values().cloned().collect()
+    }
+
     pub fn get_table_by_name(&self, name: &str) -> Option<TableReference> {
         self.state.load().by_name.get(name).cloned()
     }
