@@ -10,7 +10,12 @@ clap = { version = "4.6.7", features = ["derive"] }
 prost = "0.14.6"
 prost-types = "0.14.6"
 rand = "0.10.3"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "fs", "io-util"] }
+tokio = { version = "1.54.1", features = [
+    "fs",
+    "io-util",
+    "rt-multi-thread",
+    "sync",
+] }
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["trace", "catch-panic"] }
 tracing = "0.1.44"

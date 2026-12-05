@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
+use crate::errors;
+
 // Assumption: exclusive write access to the underlying file.
 pub struct AtomicFile {
     path: PathBuf,
@@ -73,7 +75,8 @@ impl<M: Message + Default> ProtoFile<M> {
             std::io::Error::new(std::io::ErrorKind::InvalidData, e)
         })
     }
-    pub async fn write(&self, msg: &M) -> std::io::Result<()> {
-        self.file.write(&msg.encode_to_vec()).await
+    pub async fn write(&self, msg: &M) -> errors::Result<()> {
+        self.file.write(&msg.encode_to_vec()).await?;
+        Ok(())
     }
 }

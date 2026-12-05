@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package pdb;
+
+message Column {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_INT64 = 1;
+    TYPE_BOOL = 2;
+    TYPE_VARCHAR = 3;
+  }
+
+  string name = 1;
+  Type type = 2;
+}
+
+message TableMeta {
+  bytes id = 1;
+  string name = 2;
+  repeated Column columns = 3;
+}
+
+message TableRegistry {
+  repeated TableMeta tables = 1;
+}
