@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors;
 use crate::service::Database;
+use crate::sql::{QueryDefinition, QueryStatus};
 
 #[derive(Serialize)]
 struct ErrorDto {
@@ -158,6 +159,37 @@ impl From<&crate::metastore::Table> for ShallowTableDto {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShallowQueryDto {
+    query_id: String,
+    status: QueryStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryDto {
+    query_id: String,
+    status: QueryStatus,
+    is_result_available: bool,
+    query_definition: QueryDefinition,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExecuteQueryRequestDto {
+    query_definition: QueryDefinition,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetQueryResultRequestDto {
+    #[serde(default)]
+    row_limit: Option<i32>,
+    #[serde(default)]
+    flush_result: bool,
+}
+
 struct ApiJson<T>(T);
 
 struct ApiJsonRejection(JsonRejection);
@@ -295,7 +327,10 @@ async fn handle_query_get(
     StatusCode::NOT_IMPLEMENTED
 }
 
-async fn handle_query_post(State(db): State<Arc<Database>>) -> StatusCode {
+async fn handle_query_post(
+    State(db): State<Arc<Database>>,
+    ApiJson(query_request): ApiJson<ExecuteQueryRequestDto>,
+) -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
 }
 

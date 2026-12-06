@@ -5,6 +5,7 @@ mod fileutils;
 pub mod http;
 pub mod metastore;
 pub mod service;
+pub mod sql;
 pub mod storage;
 pub mod tables;
 
