@@ -6,6 +6,7 @@ pub mod http;
 pub mod metastore;
 pub mod service;
 pub mod storage;
+pub mod tables;
 
 mod pdb_proto {
     include!(concat!(env!("OUT_DIR"), "/pdb.rs"));

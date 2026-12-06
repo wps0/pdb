@@ -1,10 +1,7 @@
-mod tables;
-
 use crate::errors;
+pub use crate::tables::{Table, TableReference, TableRegistry};
 
 use std::path::Path;
-
-pub use tables::{Table, TableReference, TableRegistry};
 
 pub struct Metastore {
     pub tables: TableRegistry,
