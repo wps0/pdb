@@ -4,6 +4,7 @@ pub mod errors;
 mod fileutils;
 pub mod http;
 pub mod metastore;
+pub mod queries;
 pub mod service;
 pub mod sql;
 pub mod storage;

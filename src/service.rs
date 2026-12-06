@@ -1,10 +1,12 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::{errors, metastore, pdb_proto, tables};
+use crate::{errors, metastore, pdb_proto, queries, tables};
 
 pub struct Database {
     pub metastore: metastore::Metastore,
+    pub planner: queries::QueryPlanner,
+    pub executor: queries::QueryExecutor,
     pub started_at: Instant,
 }
 
@@ -15,6 +17,8 @@ impl Database {
                 tables::TableRegistryConfig::new(data_dir),
             )
             .await?,
+            planner: queries::QueryPlanner {},
+            executor: queries::QueryExecutor {},
             started_at: Instant::now(),
         })
     }
