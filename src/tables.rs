@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -10,18 +10,24 @@ use crate::errors::{DatabaseError, Result};
 use crate::fileutils::ProtoFile;
 use crate::{errors, pdb_proto};
 
-pub const TABLE_REGISTRY_FILE: &str = "tableregistry.pb";
+pub(crate) const TABLE_REGISTRY_FILE: &str = "tableregistry.pb";
+pub(crate) const FILE_REGISTRY: &str = "fileregistry.pb";
+pub(crate) const TABLES_DIR: &str = "table";
+pub(crate) const TABLE_DATA_DIR: &str = "data";
 
 #[derive(Debug, Clone)]
 pub struct Table {
     meta: pdb_proto::TableMeta,
     id: Uuid,
+    base_dir: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl Table {
     pub fn new(
         name: String,
         columns: Vec<pdb_proto::Column>,
+        registry_base_dir: &Path,
     ) -> errors::Result<Self> {
         if name.trim().is_empty() || columns.is_empty() {
             return Err(DatabaseError::InvalidTableSchema {
@@ -42,6 +48,8 @@ impl Table {
         }
 
         let id = Uuid::new_v4();
+        let base_dir = registry_base_dir.join(TABLES_DIR).join(id.to_string());
+        let data_dir = base_dir.join(TABLE_DATA_DIR);
         Ok(Self {
             meta: pdb_proto::TableMeta {
                 id: id.as_bytes().to_vec(),
@@ -49,6 +57,23 @@ impl Table {
                 columns,
             },
             id,
+            base_dir,
+            data_dir,
+        })
+    }
+
+    fn from_proto(
+        meta: pdb_proto::TableMeta,
+        registry_base_dir: &Path,
+    ) -> errors::Result<Self> {
+        let id = Uuid::from_slice(&meta.id)?;
+        let base_dir = registry_base_dir.join(TABLES_DIR).join(id.to_string());
+        let data_dir = base_dir.join(TABLE_DATA_DIR);
+        Ok(Self {
+            meta,
+            id,
+            base_dir,
+            data_dir,
         })
     }
 
@@ -63,14 +88,17 @@ impl Table {
     pub fn columns(&self) -> &[pdb_proto::Column] {
         &self.meta.columns
     }
-}
 
-impl TryFrom<pdb_proto::TableMeta> for Table {
-    type Error = DatabaseError;
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
 
-    fn try_from(meta: pdb_proto::TableMeta) -> errors::Result<Self> {
-        let id = Uuid::from_slice(&meta.id)?;
-        Ok(Self { meta, id })
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn file_registry_path(&self) -> PathBuf {
+        self.base_dir.join(FILE_REGISTRY)
     }
 }
 
@@ -110,19 +138,37 @@ impl RegistryState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TableRegistryConfig {
+    base_dir: PathBuf,
+}
+
+impl TableRegistryConfig {
+    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            base_dir: base_dir.into(),
+        }
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+}
+
 pub struct TableRegistry {
+    config: TableRegistryConfig,
     // TODO: decide between arcswap and rwlock.
     state: ArcSwap<RegistryState>,
     write_lock: Mutex<ProtoFile<pdb_proto::TableRegistry>>,
 }
 
 impl TableRegistry {
-    pub async fn new(base_dir: &Path) -> errors::Result<Self> {
+    pub async fn new(config: TableRegistryConfig) -> errors::Result<Self> {
+        let registry_path = config.base_dir().join(TABLE_REGISTRY_FILE);
         Ok(Self {
+            config,
             state: ArcSwap::from_pointee(RegistryState::new()),
-            write_lock: Mutex::new(
-                ProtoFile::new(&base_dir.join(TABLE_REGISTRY_FILE)).await?,
-            ),
+            write_lock: Mutex::new(ProtoFile::new(&registry_path).await?),
         })
     }
 
@@ -139,7 +185,10 @@ impl TableRegistry {
 
         let mut state = RegistryState::new();
         for table_meta in registry.tables {
-            state.insert(Arc::new(Table::try_from(table_meta)?))?;
+            state.insert(Arc::new(Table::from_proto(
+                table_meta,
+                self.config.base_dir(),
+            )?))?;
         }
 
         self.state.store(Arc::new(state));
@@ -158,7 +207,12 @@ impl TableRegistry {
         self.state.load().by_id.get(id).cloned()
     }
 
-    pub async fn create_table(&self, table: Table) -> Result<TableReference> {
+    pub async fn create_table(
+        &self,
+        name: String,
+        columns: Vec<pdb_proto::Column>,
+    ) -> Result<TableReference> {
+        let table = Table::new(name, columns, self.config.base_dir())?;
         let file = self.write_lock.lock().await;
         let state = self.state.load_full();
 
@@ -168,7 +222,7 @@ impl TableRegistry {
         new_state.insert(table.clone())?;
 
         file.write(&new_state.to_proto()).await?;
-        self.state.swap(Arc::new(new_state));
+        self.state.store(Arc::new(new_state));
 
         Ok(table)
     }

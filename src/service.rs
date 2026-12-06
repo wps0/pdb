@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::{errors, metastore, pdb_proto};
+use crate::{errors, metastore, pdb_proto, tables};
 
 pub struct Database {
     pub metastore: metastore::Metastore,
@@ -11,7 +11,10 @@ pub struct Database {
 impl Database {
     pub async fn new(data_dir: &Path) -> errors::Result<Self> {
         Ok(Self {
-            metastore: metastore::Metastore::new(data_dir).await?,
+            metastore: metastore::Metastore::new(
+                tables::TableRegistryConfig::new(data_dir),
+            )
+            .await?,
             started_at: Instant::now(),
         })
     }
@@ -21,10 +24,7 @@ impl Database {
         name: String,
         columns: Vec<pdb_proto::Column>,
     ) -> errors::Result<metastore::TableReference> {
-        self.metastore
-            .tables
-            .create_table(metastore::Table::new(name, columns)?)
-            .await
+        self.metastore.tables.create_table(name, columns).await
     }
 
     // TODO: maybe make get_table_by_id return the result
