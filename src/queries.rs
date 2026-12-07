@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::metastore::{self};
-use crate::{errors, sql, tables};
+use crate::{errors, metastore, sql, tables};
 use sql::QueryDefinition;
 
 struct QueryPlan {
@@ -42,7 +41,7 @@ impl QueryPlanner {
 
     pub async fn plan(
         &self,
-        query: QueryDefinition,
+        query: &QueryDefinition,
     ) -> errors::Result<QueryPlan> {
         match query {
             QueryDefinition::Copy(q) => self.plan_copy_query(q).await,
@@ -96,7 +95,7 @@ impl QueryPlanner {
 
     async fn plan_copy_query(
         &self,
-        q: sql::CopyQuery,
+        q: &sql::CopyQuery,
     ) -> errors::Result<QueryPlan> {
         let dst = self
             .metastore
@@ -107,13 +106,13 @@ impl QueryPlanner {
         Ok(QueryPlan {
             plan: vec![
                 QueryPlanNode::CsvCopy {
-                    src_csv: PathBuf::from(q.source_filepath),
+                    src_csv: PathBuf::from(&q.source_filepath),
                     dst_isdb: dst_isdb.clone(),
                     rows_from: 0,
                     rows_to: None,
                     column_mapping: Self::build_column_mapping(
                         &dst,
-                        &q.destination_columns.unwrap(),
+                        q.destination_columns.as_ref().unwrap_or(&Vec::new()),
                     )?,
                 },
                 QueryPlanNode::CommitFiles {
@@ -126,7 +125,7 @@ impl QueryPlanner {
 
     fn plan_select_query(
         &self,
-        q: sql::SelectQuery,
+        q: &sql::SelectQuery,
     ) -> errors::Result<QueryPlan> {
         let table = self.metastore.tables.get_table_by_name(&q.table_name)?;
         let files = table.get_data_files();
@@ -140,17 +139,25 @@ pub type QueryReference = Arc<Query>;
 
 pub struct Query {
     id: uuid::Uuid,
+    def: sql::QueryDefinition,
     status: sql::QueryStatus,
-    plan: QueryPlan,
 }
 
 impl Query {
-    fn new(plan: QueryPlan) -> Query {
+    fn new(def: sql::QueryDefinition) -> Query {
         Query {
             id: uuid::Uuid::new_v4(),
+            def,
             status: sql::QueryStatus::Created,
-            plan,
         }
+    }
+
+    pub fn id(&self) -> &uuid::Uuid {
+        &self.id
+    }
+
+    pub fn definition(&self) -> &sql::QueryDefinition {
+        &self.def
     }
 
     pub fn status(&self) -> &sql::QueryStatus {
@@ -159,19 +166,46 @@ impl Query {
 }
 
 pub struct QueryExecutor {
-    queries: HashMap<uuid::Uuid, Arc<Query>>,
+    queries: tokio::sync::RwLock<HashMap<uuid::Uuid, Arc<Query>>>,
 }
 
+pub type QueriesReadGuard<'a> =
+    tokio::sync::RwLockReadGuard<'a, HashMap<uuid::Uuid, QueryReference>>;
+
 impl QueryExecutor {
-    pub async fn submit(
-        &mut self,
-        plan: QueryPlan,
-    ) -> errors::Result<QueryReference> {
-        let query = Arc::new(Query::new(plan));
-        self.queries.insert(query.id, query.clone()).unwrap();
-        tokio::spawn(Self::execute_query(query.clone()));
-        Ok(query)
+    pub fn new() -> Self {
+        QueryExecutor {
+            queries: tokio::sync::RwLock::new(HashMap::new()),
+        }
     }
 
-    async fn execute_query(query: QueryReference) {}
+    pub async fn submit(
+        &self,
+        def: sql::QueryDefinition,
+        plan: QueryPlan,
+    ) -> errors::Result<QueryReference> {
+        let query_ref = Arc::new(Query::new(def));
+        self.queries
+            .write()
+            .await
+            .insert(query_ref.id, query_ref.clone())
+            .unwrap();
+        tokio::spawn(Self::execute_query(query_ref.clone(), plan));
+        Ok(query_ref)
+    }
+
+    async fn execute_query(query: QueryReference, plan: QueryPlan) {}
+
+    pub async fn get_query(
+        &self,
+        id: uuid::Uuid,
+    ) -> errors::Result<QueryReference> {
+        self.queries.read().await.get(&id).cloned().ok_or_else(|| {
+            errors::DatabaseError::QueryNotFound { id: id.to_string() }
+        })
+    }
+
+    pub async fn queries(&self) -> QueriesReadGuard<'_> {
+        self.queries.read().await
+    }
 }
