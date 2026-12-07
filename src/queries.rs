@@ -2,32 +2,78 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::storage::ColumnSchema;
 use crate::{errors, metastore, sql, tables};
 use sql::QueryDefinition;
 
-struct QueryPlan {
+pub enum DataDestination {
+    None,
+    Directory {
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+        schema: Vec<ColumnSchema>,
+    },
+}
+
+pub struct QueryPlan {
     plan: Vec<QueryPlanNode>,
 }
 
+struct FullScan {
+    table: tables::TableReference,
+    files: Vec<PathBuf>,
+}
+
+impl FullScan {
+    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
+        todo!()
+    }
+}
+
+// Copies a fragment of a CSV file to a new ISDB file.
+struct CsvCopy {
+    table: tables::TableReference,
+    src_csv: PathBuf,
+    dst_isdb: PathBuf,
+    rows_from: usize,
+    has_header: bool,
+    rows_to: Option<usize>,
+    // table column idx -> CSV column idx.
+    column_mapping: Vec<usize>,
+}
+
+impl CsvCopy {
+    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
+        todo!()
+    }
+}
+
+// Makes the rows in the files visible for other queries atomically.
+struct CommitFiles {
+    table: tables::TableReference,
+    path: Vec<PathBuf>,
+}
+
+impl CommitFiles {
+    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
+        todo!()
+    }
+}
+
 enum QueryPlanNode {
-    FullScan {
-        table: tables::TableReference,
-        files: Vec<PathBuf>,
-    },
-    // Copies a fragment of a CSV file to a new ISDB file.
-    CsvCopy {
-        src_csv: PathBuf,
-        dst_isdb: PathBuf,
-        rows_from: usize,
-        rows_to: Option<usize>,
-        // CSV column idx -> column id.
-        column_mapping: Vec<usize>,
-    },
-    // Makes the rows in the files visible for other queries atomically.
-    CommitFiles {
-        table: tables::TableReference,
-        path: Vec<PathBuf>,
-    },
+    FullScan(FullScan),
+    CsvCopy(CsvCopy),
+    CommitFiles(CommitFiles),
+}
+
+impl QueryPlanNode {
+    async fn execute(&self, dst: &mut DataDestination) -> errors::Result<()> {
+        match self {
+            Self::FullScan(node) => node.execute(dst).await,
+            Self::CsvCopy(node) => node.execute(dst).await,
+            Self::CommitFiles(node) => node.execute(dst).await,
+        }
+    }
 }
 
 pub struct QueryPlanner {
@@ -105,20 +151,22 @@ impl QueryPlanner {
 
         Ok(QueryPlan {
             plan: vec![
-                QueryPlanNode::CsvCopy {
+                QueryPlanNode::CsvCopy(CsvCopy {
+                    table: dst.clone(),
                     src_csv: PathBuf::from(&q.source_filepath),
                     dst_isdb: dst_isdb.clone(),
                     rows_from: 0,
+                    has_header: q.does_csv_contain_header,
                     rows_to: None,
                     column_mapping: Self::build_column_mapping(
                         &dst,
                         q.destination_columns.as_ref().unwrap_or(&Vec::new()),
                     )?,
-                },
-                QueryPlanNode::CommitFiles {
+                }),
+                QueryPlanNode::CommitFiles(CommitFiles {
                     table: dst,
                     path: vec![dst_isdb],
-                },
+                }),
             ],
         })
     }
@@ -130,7 +178,7 @@ impl QueryPlanner {
         let table = self.metastore.tables.get_table_by_name(&q.table_name)?;
         let files = table.get_data_files();
         Ok(QueryPlan {
-            plan: vec![QueryPlanNode::FullScan { table, files }],
+            plan: vec![QueryPlanNode::FullScan(FullScan { table, files })],
         })
     }
 }
@@ -188,8 +236,7 @@ impl QueryExecutor {
         self.queries
             .write()
             .await
-            .insert(query_ref.id, query_ref.clone())
-            .unwrap();
+            .insert(query_ref.id, query_ref.clone());
         tokio::spawn(Self::execute_query(query_ref.clone(), plan));
         Ok(query_ref)
     }
