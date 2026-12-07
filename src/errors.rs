@@ -9,6 +9,7 @@ pub enum DatabaseError {
     InvalidData { reason: String },
     InvalidTableSchema { reason: String },
     IoError { error: Arc<std::io::Error> },
+    QueryNotFound { id: String },
 }
 
 impl From<std::io::Error> for DatabaseError {
@@ -33,6 +34,22 @@ impl From<csv::Error> for DatabaseError {
         match err.into_kind() {
             csv::ErrorKind::Io(io_err) => Self::from(io_err),
             _ => Self::InvalidData { reason },
+        }
+    }
+}
+
+impl From<std::num::ParseIntError> for DatabaseError {
+    fn from(err: std::num::ParseIntError) -> Self {
+        Self::InvalidData {
+            reason: format!("invalid INT64: {err}"),
+        }
+    }
+}
+
+impl From<std::str::ParseBoolError> for DatabaseError {
+    fn from(err: std::str::ParseBoolError) -> Self {
+        Self::InvalidData {
+            reason: format!("invalid BOOL: {err}"),
         }
     }
 }

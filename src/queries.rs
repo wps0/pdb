@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::storage::ColumnSchema;
-use crate::{errors, metastore, sql, tables};
+use crate::{errors, metastore, sql, storage, tables};
 use sql::QueryDefinition;
 
 pub enum DataDestination {
@@ -11,7 +10,7 @@ pub enum DataDestination {
     Directory {
         dir: PathBuf,
         files: Vec<PathBuf>,
-        schema: Vec<ColumnSchema>,
+        schema: Vec<storage::ColumnSchema>,
     },
 }
 
@@ -25,7 +24,7 @@ struct FullScan {
 }
 
 impl FullScan {
-    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, _dst: &mut DataDestination) -> errors::Result<()> {
         todo!()
     }
 }
@@ -43,8 +42,79 @@ struct CsvCopy {
 }
 
 impl CsvCopy {
-    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
-        todo!()
+    async fn execute(self, _: &mut DataDestination) -> errors::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let res = self.copy_sync();
+            if res.is_err() {
+                std::fs::remove_file(&self.dst_isdb);
+            }
+            res
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    fn copy_sync(&self) -> errors::Result<()> {
+        let schema = self.table.storage_schema()?;
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(self.has_header)
+            .from_path(&self.src_csv)?;
+        let mut writer =
+            storage::DataFileWriter::from_path(&self.dst_isdb, schema.clone())?;
+
+        let end_row: usize = self.rows_to.unwrap_or(usize::MAX);
+        let mut record = csv::StringRecord::new();
+        for row_idx in 0..end_row {
+            if !reader.read_record(&mut record)? {
+                break;
+            }
+            if row_idx < self.rows_from {
+                continue;
+            }
+            writer.append_row(self.decode_row(&record, &schema)?)?;
+        }
+
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn decode_row(
+        &self,
+        record: &csv::StringRecord,
+        schema: &Vec<storage::ColumnSchema>,
+    ) -> errors::Result<Vec<storage::Value>> {
+        let mut row = Vec::with_capacity(schema.len());
+        for col_idx in 0..schema.len() {
+            let csv_idx = self.column_mapping[col_idx];
+            if csv_idx >= record.len() {
+                return Err(errors::DatabaseError::InvalidData {
+                    reason: format!(
+                        "CSV row has {} columns, needed index {csv_idx}",
+                        record.len()
+                    ),
+                });
+            }
+            row.push(Self::parse_csv_cell(
+                &record[csv_idx],
+                schema[col_idx].ctype(),
+            )?);
+        }
+        Ok(row)
+    }
+
+    fn parse_csv_cell(
+        cell: &str,
+        ctype: storage::ColumnType,
+    ) -> errors::Result<storage::Value> {
+        Ok(match ctype {
+            storage::ColumnType::VarChar => storage::Value::from(cell),
+            storage::ColumnType::Int64 => {
+                storage::Value::from(cell.trim().parse::<i64>()?)
+            }
+            storage::ColumnType::Bool => storage::Value::from(
+                cell.trim().to_ascii_lowercase().parse::<bool>()?,
+            ),
+        })
     }
 }
 
@@ -55,7 +125,7 @@ struct CommitFiles {
 }
 
 impl CommitFiles {
-    async fn execute(&self, _: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, _: &mut DataDestination) -> errors::Result<()> {
         self.table.add_data_file(&self.path).await?;
         Ok(())
     }
@@ -68,7 +138,7 @@ enum QueryPlanNode {
 }
 
 impl QueryPlanNode {
-    async fn execute(&self, dst: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, dst: &mut DataDestination) -> errors::Result<()> {
         match self {
             Self::FullScan(node) => node.execute(dst).await,
             Self::CsvCopy(node) => node.execute(dst).await,
