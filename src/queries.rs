@@ -12,11 +12,26 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
-    pub fn new(tmp_dir: PathBuf) -> Self {
+    pub fn new(tmp_dir: PathBuf) -> ExecutionContext {
         ExecutionContext {
             tmp_dir,
             result_files: Vec::new(),
             result_schema: Vec::new(),
+        }
+    }
+
+    fn take_result(&mut self) -> QueryResult {
+        QueryResult {
+            files: std::mem::take(&mut self.result_files),
+            schema: std::mem::take(&mut self.result_schema),
+        }
+    }
+}
+
+impl Drop for ExecutionContext {
+    fn drop(&mut self) {
+        for file in &self.result_files {
+            std::fs::remove_file(file).ok();
         }
     }
 }
@@ -59,15 +74,9 @@ struct CsvCopy {
 
 impl CsvCopy {
     async fn execute(self, _: &mut ExecutionContext) -> errors::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            let res = self.copy_sync();
-            if res.is_err() {
-                std::fs::remove_file(&self.dst_isdb);
-            }
-            res
-        })
-        .await
-        .map_err(std::io::Error::other)?
+        tokio::task::spawn_blocking(move || self.copy_sync())
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     fn copy_sync(&self) -> errors::Result<()> {
@@ -144,6 +153,12 @@ impl CommitFiles {
     async fn execute(self, _: &mut ExecutionContext) -> errors::Result<()> {
         self.table.add_data_file(&self.path).await?;
         Ok(())
+    }
+}
+
+impl Drop for CommitFiles {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.path).ok();
     }
 }
 
@@ -270,12 +285,32 @@ impl QueryPlanner {
     }
 }
 
+pub struct QueryResult {
+    pub files: Vec<PathBuf>,
+    pub schema: Vec<storage::ColumnSchema>,
+}
+
+impl Drop for QueryResult {
+    fn drop(&mut self) {
+        for file in &self.files {
+            std::fs::remove_file(file).ok();
+        }
+    }
+}
+
+pub struct QueryState {
+    pub status: sql::QueryStatus,
+    pub result: Option<QueryResult>,
+    pub error: Option<String>,
+}
+
 pub type QueryReference = Arc<Query>;
+pub type QueryStateReadGuard<'a> = tokio::sync::RwLockReadGuard<'a, QueryState>;
 
 pub struct Query {
     id: uuid::Uuid,
     def: sql::QueryDefinition,
-    status: sql::QueryStatus,
+    state: tokio::sync::RwLock<QueryState>,
 }
 
 impl Query {
@@ -283,7 +318,11 @@ impl Query {
         Query {
             id: uuid::Uuid::new_v4(),
             def,
-            status: sql::QueryStatus::Created,
+            state: tokio::sync::RwLock::new(QueryState {
+                status: sql::QueryStatus::Created,
+                result: None,
+                error: None,
+            }),
         }
     }
 
@@ -295,12 +334,33 @@ impl Query {
         &self.def
     }
 
-    pub fn status(&self) -> &sql::QueryStatus {
-        &self.status
+    pub async fn state(&self) -> QueryStateReadGuard<'_> {
+        self.state.read().await
+    }
+
+    pub async fn flush_result(&self) {
+        self.state.write().await.result = None;
+    }
+
+    async fn set_status(&self, status: sql::QueryStatus) {
+        self.state.write().await.status = status;
+    }
+
+    async fn set_completed(&self, result: Option<QueryResult>) {
+        let mut st = self.state.write().await;
+        st.status = sql::QueryStatus::Completed;
+        st.result = result;
+    }
+
+    async fn set_failed(&self, error: String) {
+        let mut st = self.state.write().await;
+        st.status = sql::QueryStatus::Failed;
+        st.error = Some(error);
     }
 }
 
 pub struct QueryExecutor {
+    tmp_dir: PathBuf,
     queries: tokio::sync::RwLock<HashMap<uuid::Uuid, Arc<Query>>>,
 }
 
@@ -308,8 +368,9 @@ pub type QueriesReadGuard<'a> =
     tokio::sync::RwLockReadGuard<'a, HashMap<uuid::Uuid, QueryReference>>;
 
 impl QueryExecutor {
-    pub fn new() -> Self {
+    pub fn new(tmp_dir: PathBuf) -> QueryExecutor {
         QueryExecutor {
+            tmp_dir,
             queries: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
@@ -324,7 +385,10 @@ impl QueryExecutor {
             .write()
             .await
             .insert(query_ref.id, query_ref.clone());
-        tokio::spawn(Self::execute_query(query_ref.clone(), plan));
+        let ctx = ExecutionContext::new(self.tmp_dir.clone());
+
+        tokio::spawn(Self::execute_query(query_ref.clone(), plan, ctx));
+
         Ok(query_ref)
     }
 
@@ -341,5 +405,25 @@ impl QueryExecutor {
         self.queries.read().await
     }
 
-    async fn execute_query(query: QueryReference, plan: QueryPlan) {}
+    async fn execute_query(
+        query: QueryReference,
+        plan: QueryPlan,
+        mut ctx: ExecutionContext,
+    ) {
+        query.set_status(sql::QueryStatus::Running).await;
+
+        for node in plan.plan {
+            if let Err(err) = node.execute(&mut ctx).await {
+                query.set_failed(format!("{err:?}")).await;
+                return;
+            }
+        }
+
+        let result: Option<QueryResult> = match query.definition() {
+            sql::QueryDefinition::Select(_) => Some(ctx.take_result()),
+            sql::QueryDefinition::Copy(_) => None,
+        };
+
+        query.set_completed(result).await;
+    }
 }

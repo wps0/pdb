@@ -22,7 +22,9 @@ impl Database {
         Ok(Self {
             metastore: metastore.clone(),
             planner: queries::QueryPlanner::new(metastore),
-            executor: queries::QueryExecutor::new(),
+            executor: queries::QueryExecutor::new(
+                data_dir.join(tables::TMP_DIR),
+            ),
             started_at: Instant::now(),
         })
     }
