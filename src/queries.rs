@@ -51,12 +51,13 @@ impl CsvCopy {
 // Makes the rows in the files visible for other queries atomically.
 struct CommitFiles {
     table: tables::TableReference,
-    path: Vec<PathBuf>,
+    path: PathBuf,
 }
 
 impl CommitFiles {
-    async fn execute(&self, _dst: &mut DataDestination) -> errors::Result<()> {
-        todo!()
+    async fn execute(&self, _: &mut DataDestination) -> errors::Result<()> {
+        self.table.add_data_file(&self.path).await?;
+        Ok(())
     }
 }
 
@@ -165,7 +166,7 @@ impl QueryPlanner {
                 }),
                 QueryPlanNode::CommitFiles(CommitFiles {
                     table: dst,
-                    path: vec![dst_isdb],
+                    path: dst_isdb,
                 }),
             ],
         })
@@ -241,8 +242,6 @@ impl QueryExecutor {
         Ok(query_ref)
     }
 
-    async fn execute_query(query: QueryReference, plan: QueryPlan) {}
-
     pub async fn get_query(
         &self,
         id: uuid::Uuid,
@@ -255,4 +254,6 @@ impl QueryExecutor {
     pub async fn queries(&self) -> QueriesReadGuard<'_> {
         self.queries.read().await
     }
+
+    async fn execute_query(query: QueryReference, plan: QueryPlan) {}
 }
