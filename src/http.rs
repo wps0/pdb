@@ -54,17 +54,28 @@ impl IntoResponse for errors::DatabaseError {
                 }),
             )
                 .into_response(),
-            err @ (DatabaseError::InvalidData { .. }
-            | DatabaseError::IoError { .. }) => {
-                tracing::error!("internal error: {err:?}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorDto {
-                        message: "internal server error".into(),
-                    }),
-                )
-                    .into_response()
-            }
+            DatabaseError::InvalidData { reason } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorDto {
+                    message: "internal server error: ".to_owned() + &reason,
+                }),
+            )
+                .into_response(),
+            DatabaseError::IoError { error } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorDto {
+                    message: "internal server error".to_owned()
+                        + &error.to_string(),
+                }),
+            )
+                .into_response(),
+            DatabaseError::QueryNotFound { id } => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorDto {
+                    message: format!("query '{id}' not found"),
+                }),
+            )
+                .into_response(),
         }
     }
 }
@@ -324,7 +335,7 @@ async fn handle_queries_get(
     for q in queries.values() {
         out.push(ShallowQueryDto {
             query_id: q.id().to_string(),
-            status: *q.status(),
+            status: q.state().await.status,
         });
     }
     Ok(Json(out))
@@ -337,14 +348,12 @@ async fn handle_query_get(
     let id = uuid::Uuid::parse_str(&query_id)
         .map_err(|_| DatabaseError::QueryNotFound { id: query_id })?;
     let query = db.executor.get_query(id).await?;
-    let status = *query.status();
-    let is_result_available = status == QueryStatus::Completed
-        && matches!(query.definition(), QueryDefinition::Select(_));
+    let state = query.state().await;
 
     Ok(Json(QueryDto {
         query_id: query.id().to_string(),
-        status,
-        is_result_available,
+        status: state.status,
+        is_result_available: state.result.is_some(),
         query_definition: query.definition().clone(),
     }))
 }
@@ -352,13 +361,30 @@ async fn handle_query_get(
 async fn handle_query_post(
     State(db): State<Arc<Database>>,
     ApiJson(query_request): ApiJson<ExecuteQueryRequestDto>,
-) -> errors::Result<Json<String>> {
-    Ok(Json(
-        db.execute_query(query_request.query_definition)
-            .await?
-            .id()
-            .to_string(),
-    ))
+) -> Result<Json<String>, Response> {
+    match db.execute_query(query_request.query_definition).await {
+        Ok(query) => Ok(Json(query.id().to_string())),
+        Err(DatabaseError::TableNotFound { name }) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(MultipleProblemsErrorDto {
+                problems: vec![ProblemDto {
+                    error: format!("table '{name}' not found"),
+                }],
+            }),
+        )
+            .into_response()),
+        Err(
+            DatabaseError::InvalidData { reason }
+            | DatabaseError::InvalidTableSchema { reason },
+        ) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(MultipleProblemsErrorDto {
+                problems: vec![ProblemDto { error: reason }],
+            }),
+        )
+            .into_response()),
+        Err(other) => Err(other.into_response()),
+    }
 }
 
 async fn handle_result_get(
@@ -371,8 +397,31 @@ async fn handle_result_get(
 async fn handle_error_get(
     State(db): State<Arc<Database>>,
     Path(query_id): Path<String>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+) -> Result<Json<MultipleProblemsErrorDto>, Response> {
+    let id = uuid::Uuid::parse_str(&query_id)
+        .map_err(|_| DatabaseError::QueryNotFound { id: query_id })
+        .map_err(IntoResponse::into_response)?;
+    let query = db
+        .executor
+        .get_query(id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let state = query.state().await;
+
+    if state.status != QueryStatus::Failed {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorDto {
+                message: "error is not available for thsi query".to_owned(),
+            }),
+        )
+            .into_response());
+    }
+    Ok(Json(MultipleProblemsErrorDto {
+        problems: vec![ProblemDto {
+            error: state.error.clone().unwrap_or_default(),
+        }],
+    }))
 }
 
 #[derive(Serialize)]
@@ -388,7 +437,7 @@ async fn handle_system_info_get(
     State(db): State<Arc<Database>>,
 ) -> Json<SystemInfoDto> {
     Json(SystemInfoDto {
-        interface_version: "2.1.0",
+        interface_version: "1.0.0",
         version: env!("CARGO_PKG_VERSION"),
         author: "Piotr Wieczorek (448541)",
         uptime: db.started_at.elapsed().as_secs() as i64,

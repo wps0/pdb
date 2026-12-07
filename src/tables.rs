@@ -1,30 +1,37 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 use arc_swap::ArcSwap;
+use tokio::fs::File;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::errors::{DatabaseError, Result};
 use crate::fileutils::ProtoFile;
-use crate::{errors, pdb_proto};
+use crate::{errors, pdb_proto, storage};
 
 pub(crate) const TABLE_REGISTRY_FILE: &str = "tableregistry.pb";
-pub(crate) const FILE_REGISTRY: &str = "fileregistry.pb";
 pub(crate) const TABLES_DIR: &str = "table";
 pub(crate) const TABLE_DATA_DIR: &str = "data";
+pub(crate) const TMP_DIR: &str = "tmp";
+pub(crate) const DATA_FILE_EXTENSION: &str = "isdb";
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Table {
     meta: pdb_proto::TableMeta,
     id: Uuid,
     base_dir: PathBuf,
     data_dir: PathBuf,
+    tmp_dir: PathBuf,
+    data_dir_file: File,
+    tmp_dir_file: File,
+    data_files: ArcSwap<Vec<PathBuf>>,
 }
 
 impl Table {
-    pub fn new(
+    pub async fn new(
         name: String,
         columns: Vec<pdb_proto::Column>,
         registry_base_dir: &Path,
@@ -50,6 +57,13 @@ impl Table {
         let id = Uuid::new_v4();
         let base_dir = registry_base_dir.join(TABLES_DIR).join(id.to_string());
         let data_dir = base_dir.join(TABLE_DATA_DIR);
+        let tmp_dir = registry_base_dir.join(TMP_DIR);
+
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        tokio::fs::create_dir_all(&data_dir).await?;
+        let data_dir_file = File::open(&data_dir).await?;
+        let tmp_dir_file = File::open(&tmp_dir).await?;
+
         Ok(Self {
             meta: pdb_proto::TableMeta {
                 id: id.as_bytes().to_vec(),
@@ -59,21 +73,36 @@ impl Table {
             id,
             base_dir,
             data_dir,
+            tmp_dir,
+            data_dir_file,
+            tmp_dir_file,
+            data_files: ArcSwap::from_pointee(Vec::new()),
         })
     }
 
-    fn from_proto(
+    async fn from_proto(
         meta: pdb_proto::TableMeta,
         registry_base_dir: &Path,
     ) -> errors::Result<Self> {
         let id = Uuid::from_slice(&meta.id)?;
         let base_dir = registry_base_dir.join(TABLES_DIR).join(id.to_string());
         let data_dir = base_dir.join(TABLE_DATA_DIR);
+        let tmp_dir = registry_base_dir.join(TMP_DIR);
+        let files = load_data_files(&data_dir).await?;
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        tokio::fs::create_dir_all(&data_dir).await?;
+        let data_dir_file = File::open(&data_dir).await?;
+        let tmp_dir_file = File::open(&tmp_dir).await?;
+
         Ok(Self {
             meta,
             id,
             base_dir,
             data_dir,
+            tmp_dir,
+            data_dir_file,
+            tmp_dir_file,
+            data_files: ArcSwap::from_pointee(files),
         })
     }
 
@@ -89,6 +118,16 @@ impl Table {
         &self.meta.columns
     }
 
+    pub fn storage_schema(&self) -> errors::Result<Vec<storage::ColumnSchema>> {
+        let mut schema = Vec::with_capacity(self.meta.columns.len());
+        for col in &self.meta.columns {
+            schema.push(storage::ColumnSchema::new(
+                storage::ColumnType::try_from(col.r#type())?,
+            ));
+        }
+        Ok(schema)
+    }
+
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
@@ -97,8 +136,75 @@ impl Table {
         &self.data_dir
     }
 
-    pub fn file_registry_path(&self) -> PathBuf {
-        self.base_dir.join(FILE_REGISTRY)
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp_dir
+    }
+
+    // Get the snapshot of committed data files.
+    pub fn get_data_files(&self) -> Vec<PathBuf> {
+        self.data_files.load().as_ref().clone()
+    }
+
+    pub async fn add_data_file(
+        &self,
+        src_path: &Path,
+    ) -> errors::Result<PathBuf> {
+        let tmp_file = tokio::fs::File::open(src_path).await?;
+        tmp_file.sync_data().await?;
+        drop(tmp_file);
+
+        let dest_path = self
+            .data_dir
+            .join(format!("{}.{DATA_FILE_EXTENSION}", Uuid::new_v4()));
+
+        tokio::fs::rename(src_path, &dest_path).await?;
+        self.data_dir_file.sync_data().await?;
+
+        self.data_files.rcu(|current| {
+            let mut next = (**current).clone();
+            next.push(dest_path.clone());
+            next
+        });
+
+        Ok(dest_path)
+    }
+
+    // Create an empty data file in db-root/tmp.
+    pub async fn make_temp_data_file(&self) -> errors::Result<PathBuf> {
+        let path = self
+            .tmp_dir
+            .join(format!("{}.{DATA_FILE_EXTENSION}", Uuid::new_v4()));
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        Ok(path)
+    }
+
+    async fn load_data_files(&self) -> errors::Result<Vec<PathBuf>> {
+        let mut entries = match tokio::fs::read_dir(&self.data_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut files = vec![];
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            if path.extension().is_some()
+                && path.extension().unwrap() != DATA_FILE_EXTENSION
+            {
+                continue;
+            }
+            files.push(path);
+        }
+        Ok(files)
     }
 }
 
@@ -141,17 +247,22 @@ impl RegistryState {
 #[derive(Debug, Clone)]
 pub struct TableRegistryConfig {
     base_dir: PathBuf,
+    tmp_dir: PathBuf,
 }
 
 impl TableRegistryConfig {
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            base_dir: base_dir.into(),
-        }
+        let base_dir = base_dir.into();
+        let tmp_dir = base_dir.join(TMP_DIR);
+        Self { base_dir, tmp_dir }
     }
 
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp_dir
     }
 }
 
@@ -165,6 +276,7 @@ pub struct TableRegistry {
 impl TableRegistry {
     pub async fn new(config: TableRegistryConfig) -> errors::Result<Self> {
         let registry_path = config.base_dir().join(TABLE_REGISTRY_FILE);
+        tokio::fs::create_dir_all(config.tmp_dir()).await?;
         Ok(Self {
             config,
             state: ArcSwap::from_pointee(RegistryState::new()),
@@ -174,6 +286,9 @@ impl TableRegistry {
 
     pub async fn load(&self) -> errors::Result<()> {
         let file = self.write_lock.lock().await;
+
+        tokio::fs::remove_dir_all(self.config.tmp_dir()).await?;
+        tokio::fs::create_dir_all(self.config.tmp_dir()).await?;
 
         let registry = match file.read().await {
             Ok(registry) => registry,
@@ -185,10 +300,9 @@ impl TableRegistry {
 
         let mut state = RegistryState::new();
         for table_meta in registry.tables {
-            state.insert(Arc::new(Table::from_proto(
-                table_meta,
-                self.config.base_dir(),
-            )?))?;
+            let table =
+                Table::from_proto(table_meta, self.config.base_dir()).await?;
+            state.insert(Arc::new(table))?;
         }
 
         self.state.store(Arc::new(state));
@@ -199,12 +313,25 @@ impl TableRegistry {
         self.state.load().by_id.values().cloned().collect()
     }
 
-    pub fn get_table_by_name(&self, name: &str) -> Option<TableReference> {
-        self.state.load().by_name.get(name).cloned()
+    pub fn get_table_by_name(
+        &self,
+        name: &str,
+    ) -> errors::Result<TableReference> {
+        match self.state.load().by_name.get(name).cloned() {
+            Some(table) => Ok(table),
+            None => Err(errors::DatabaseError::TableNotFound {
+                name: name.to_owned(),
+            }),
+        }
     }
 
-    pub fn get_table_by_id(&self, id: &Uuid) -> Option<TableReference> {
-        self.state.load().by_id.get(id).cloned()
+    pub fn get_table_by_id(&self, id: &Uuid) -> errors::Result<TableReference> {
+        match self.state.load().by_id.get(id).cloned() {
+            Some(table) => Ok(table),
+            None => Err(errors::DatabaseError::TableNotFound {
+                name: id.to_string(),
+            }),
+        }
     }
 
     pub async fn create_table(
@@ -212,7 +339,7 @@ impl TableRegistry {
         name: String,
         columns: Vec<pdb_proto::Column>,
     ) -> Result<TableReference> {
-        let table = Table::new(name, columns, self.config.base_dir())?;
+        let table = Table::new(name, columns, self.config.base_dir()).await?;
         let file = self.write_lock.lock().await;
         let state = self.state.load_full();
 
