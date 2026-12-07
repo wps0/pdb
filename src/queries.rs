@@ -5,13 +5,20 @@ use std::sync::Arc;
 use crate::{errors, metastore, sql, storage, tables};
 use sql::QueryDefinition;
 
-pub enum DataDestination {
-    None,
-    Directory {
-        dir: PathBuf,
-        files: Vec<PathBuf>,
-        schema: Vec<storage::ColumnSchema>,
-    },
+pub struct ExecutionContext {
+    pub tmp_dir: PathBuf,
+    pub result_files: Vec<PathBuf>,
+    pub result_schema: Vec<storage::ColumnSchema>,
+}
+
+impl ExecutionContext {
+    pub fn new(tmp_dir: PathBuf) -> Self {
+        ExecutionContext {
+            tmp_dir,
+            result_files: Vec::new(),
+            result_schema: Vec::new(),
+        }
+    }
 }
 
 pub struct QueryPlan {
@@ -24,8 +31,17 @@ struct FullScan {
 }
 
 impl FullScan {
-    async fn execute(self, _dst: &mut DataDestination) -> errors::Result<()> {
-        todo!()
+    async fn execute(self, ctx: &mut ExecutionContext) -> errors::Result<()> {
+        ctx.result_schema = self.table.storage_schema()?;
+        for src in &self.files {
+            let target =
+                ctx.tmp_dir.join(format!("{}.isdb", uuid::Uuid::new_v4()));
+            if tokio::fs::hard_link(src, &target).await.is_err() {
+                tokio::fs::copy(src, &target).await?;
+            }
+            ctx.result_files.push(target);
+        }
+        Ok(())
     }
 }
 
@@ -42,7 +58,7 @@ struct CsvCopy {
 }
 
 impl CsvCopy {
-    async fn execute(self, _: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, _: &mut ExecutionContext) -> errors::Result<()> {
         tokio::task::spawn_blocking(move || {
             let res = self.copy_sync();
             if res.is_err() {
@@ -125,7 +141,7 @@ struct CommitFiles {
 }
 
 impl CommitFiles {
-    async fn execute(self, _: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, _: &mut ExecutionContext) -> errors::Result<()> {
         self.table.add_data_file(&self.path).await?;
         Ok(())
     }
@@ -138,11 +154,11 @@ enum QueryPlanNode {
 }
 
 impl QueryPlanNode {
-    async fn execute(self, dst: &mut DataDestination) -> errors::Result<()> {
+    async fn execute(self, ctx: &mut ExecutionContext) -> errors::Result<()> {
         match self {
-            Self::FullScan(node) => node.execute(dst).await,
-            Self::CsvCopy(node) => node.execute(dst).await,
-            Self::CommitFiles(node) => node.execute(dst).await,
+            Self::FullScan(node) => node.execute(ctx).await,
+            Self::CsvCopy(node) => node.execute(ctx).await,
+            Self::CommitFiles(node) => node.execute(ctx).await,
         }
     }
 }
