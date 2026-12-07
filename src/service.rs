@@ -1,10 +1,11 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{errors, metastore, pdb_proto, queries, tables};
 
 pub struct Database {
-    pub metastore: metastore::Metastore,
+    pub metastore: Arc<metastore::Metastore>,
     pub planner: queries::QueryPlanner,
     pub executor: queries::QueryExecutor,
     pub started_at: Instant,
@@ -12,12 +13,15 @@ pub struct Database {
 
 impl Database {
     pub async fn new(data_dir: &Path) -> errors::Result<Self> {
-        Ok(Self {
-            metastore: metastore::Metastore::new(
-                tables::TableRegistryConfig::new(data_dir),
-            )
+        let metastore = Arc::new(
+            metastore::Metastore::new(tables::TableRegistryConfig::new(
+                data_dir,
+            ))
             .await?,
-            planner: queries::QueryPlanner {},
+        );
+        Ok(Self {
+            metastore: metastore.clone(),
+            planner: queries::QueryPlanner::new(metastore),
             executor: queries::QueryExecutor {},
             started_at: Instant::now(),
         })
@@ -36,12 +40,7 @@ impl Database {
         &self,
         id: uuid::Uuid,
     ) -> errors::Result<metastore::TableReference> {
-        match self.metastore.tables.get_table_by_id(&id) {
-            Some(table) => Ok(table),
-            None => Err(errors::DatabaseError::TableNotFound {
-                name: id.to_string(),
-            }),
-        }
+        self.metastore.tables.get_table_by_id(&id)
     }
 
     pub async fn delete_table(
