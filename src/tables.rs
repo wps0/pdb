@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use tokio::fs::File;
@@ -26,6 +27,7 @@ pub struct Table {
     tmp_dir: PathBuf,
     data_dir_file: File,
     data_files: ArcSwap<Vec<PathBuf>>,
+    deleted: AtomicBool,
 }
 
 impl Table {
@@ -73,6 +75,7 @@ impl Table {
             tmp_dir,
             data_dir_file,
             data_files: ArcSwap::from_pointee(Vec::new()),
+            deleted: AtomicBool::new(false),
         })
     }
 
@@ -97,6 +100,7 @@ impl Table {
             tmp_dir,
             data_dir_file,
             data_files: ArcSwap::from_pointee(files),
+            deleted: AtomicBool::new(false),
         })
     }
 
@@ -199,6 +203,14 @@ impl Table {
             files.push(path);
         }
         Ok(files)
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if self.deleted.load(Ordering::Acquire) {
+            std::fs::remove_dir_all(&self.base_dir).ok();
+        }
     }
 }
 
@@ -340,7 +352,10 @@ impl TableRegistry {
         let table = Arc::new(table);
         let mut new_state = (*state).clone();
 
-        new_state.insert(table.clone())?;
+        if let Err(err) = new_state.insert(table.clone()) {
+            table.deleted.store(true, Ordering::Release);
+            return Err(err);
+        }
 
         file.write(&new_state.to_proto()).await?;
         self.state.store(Arc::new(new_state));
@@ -366,6 +381,7 @@ impl TableRegistry {
         new_state.by_name.remove(table.name());
         file.write(&new_state.to_proto()).await?;
         self.state.store(Arc::new(new_state));
+        table.deleted.store(true, Ordering::Release);
 
         Ok(())
     }

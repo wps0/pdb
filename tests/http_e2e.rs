@@ -155,12 +155,14 @@ fn test_table_get() {
 
 #[test]
 fn test_table_delete() {
-    run_test(|mut app, _| async move {
-        let uri = format!("/table/{}", create_nums_table(&mut app).await);
+    run_test(|mut app, dir| async move {
+        let id = create_nums_table(&mut app).await;
+        let uri = format!("/table/{id}");
 
         let (status, _) = send(&mut app, "DELETE", &uri, "").await;
 
         assert_eq!(status, StatusCode::OK);
+        assert!(!dir.path().join("table").join(&id).exists());
 
         let (status, _) = send(&mut app, "GET", &uri, "").await;
 
