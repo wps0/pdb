@@ -316,22 +316,49 @@ async fn handle_table_put(
     ))
 }
 
-async fn handle_queries_get(State(db): State<Arc<Database>>) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+async fn handle_queries_get(
+    State(db): State<Arc<Database>>,
+) -> errors::Result<Json<Vec<ShallowQueryDto>>> {
+    let queries = db.executor.queries().await;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries.values() {
+        out.push(ShallowQueryDto {
+            query_id: q.id().to_string(),
+            status: *q.status(),
+        });
+    }
+    Ok(Json(out))
 }
 
 async fn handle_query_get(
     State(db): State<Arc<Database>>,
     Path(query_id): Path<String>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+) -> errors::Result<Json<QueryDto>> {
+    let id = uuid::Uuid::parse_str(&query_id)
+        .map_err(|_| DatabaseError::QueryNotFound { id: query_id })?;
+    let query = db.executor.get_query(id).await?;
+    let status = *query.status();
+    let is_result_available = status == QueryStatus::Completed
+        && matches!(query.definition(), QueryDefinition::Select(_));
+
+    Ok(Json(QueryDto {
+        query_id: query.id().to_string(),
+        status,
+        is_result_available,
+        query_definition: query.definition().clone(),
+    }))
 }
 
 async fn handle_query_post(
     State(db): State<Arc<Database>>,
     ApiJson(query_request): ApiJson<ExecuteQueryRequestDto>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+) -> errors::Result<Json<String>> {
+    Ok(Json(
+        db.execute_query(query_request.query_definition)
+            .await?
+            .id()
+            .to_string(),
+    ))
 }
 
 async fn handle_result_get(
