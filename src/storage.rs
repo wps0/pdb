@@ -1,14 +1,13 @@
 use std::cmp::min;
 use std::convert::TryInto;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Error, Read, Write};
-use std::io::{ErrorKind, Seek};
+use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
-use std::vec;
 use std::simd::Simd;
 use std::simd::num::{SimdInt, SimdUint};
+use std::sync::Arc;
+use std::vec;
 
 use zstd::zstd_safe::CompressionLevel;
 
@@ -16,6 +15,7 @@ use crate::encodings::{
     delta_decode, delta_encode, vle_decode, vle_decode_from_stream, vle_encode,
     zigzag_decode, zigzag_encode,
 };
+use crate::{errors, pdb_proto};
 
 pub const BATCH_SIZE: usize = 1024;
 pub const DEFAULT_COMPRESSION_LEVEL: CompressionLevel = 7;
@@ -30,7 +30,34 @@ pub enum ColumnType {
     Bool = 1,
     Int64 = 2,
     VarChar = 3,
-    // TODO: VLE INT, jakieś encodingi
+}
+
+impl TryFrom<pdb_proto::column::Type> for ColumnType {
+    type Error = errors::DatabaseError;
+
+    fn try_from(t: pdb_proto::column::Type) -> errors::Result<Self> {
+        use pdb_proto::column::Type;
+        match t {
+            Type::Bool => Ok(Self::Bool),
+            Type::Int64 => Ok(Self::Int64),
+            Type::Varchar => Ok(Self::VarChar),
+            Type::Unspecified => {
+                Err(errors::DatabaseError::InvalidTableSchema {
+                    reason: "unspecified column type".to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl From<ColumnType> for pdb_proto::column::Type {
+    fn from(t: ColumnType) -> Self {
+        match t {
+            ColumnType::Bool => Self::Bool,
+            ColumnType::Int64 => Self::Int64,
+            ColumnType::VarChar => Self::Varchar,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -651,6 +678,13 @@ impl DataFileWriter {
         }
     }
 
+    pub fn from_path(
+        path: &Path,
+        schema: Vec<ColumnSchema>,
+    ) -> std::io::Result<Self> {
+        Ok(DataFileWriter::new(schema, Arc::new(File::create(path)?)))
+    }
+
     fn write_file_header(&mut self) -> std::io::Result<usize> {
         let header = DataFileHeader {
             n_cols: self.columns.len(),
@@ -742,6 +776,13 @@ impl DataFileWriter {
         Ok(file_header_size + hdr_size + part_size)
     }
 
+    fn maybe_flush(&mut self) -> std::io::Result<()> {
+        if self.columns.first().is_some_and(|c| c.len() >= BATCH_SIZE) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn columns_mut(&mut self) -> &mut [Column] {
         &mut self.columns
     }
@@ -767,7 +808,7 @@ impl DataFileWriter {
         for (column, value) in self.columns.iter_mut().zip(row) {
             column.push(value);
         }
-        Ok(())
+        self.maybe_flush()
     }
 
     pub fn append_row_ref(&mut self, row: &[Value]) -> std::io::Result<()> {
@@ -776,7 +817,7 @@ impl DataFileWriter {
         {
             column.push(value);
         }
-        Ok(())
+        self.maybe_flush()
     }
 }
 

@@ -26,3 +26,13 @@ impl From<uuid::Error> for DatabaseError {
         }
     }
 }
+
+impl From<csv::Error> for DatabaseError {
+    fn from(err: csv::Error) -> Self {
+        let reason = err.to_string();
+        match err.into_kind() {
+            csv::ErrorKind::Io(io_err) => Self::from(io_err),
+            _ => Self::InvalidData { reason },
+        }
+    }
+}
