@@ -9,9 +9,11 @@ use axum::{Json, Router};
 use errors::DatabaseError;
 use serde::{Deserialize, Serialize};
 
-use crate::errors;
 use crate::service::Database;
-use crate::sql::{QueryDefinition, QueryStatus};
+use crate::sql::{
+    QueryDefinition, QueryResultBatch, QueryStatus, ResultColumn,
+};
+use crate::{errors, storage};
 
 #[derive(Serialize)]
 struct ErrorDto {
@@ -77,6 +79,12 @@ impl IntoResponse for errors::DatabaseError {
             )
                 .into_response(),
         }
+    }
+}
+
+impl From<DatabaseError> for Response {
+    fn from(err: DatabaseError) -> Response {
+        err.into_response()
     }
 }
 
@@ -257,7 +265,7 @@ pub async fn serve(
     Ok(())
 }
 
-fn setup_http_service(state: Arc<Database>) -> Router {
+pub fn setup_http_service(state: Arc<Database>) -> Router {
     Router::new()
         .route("/tables", get(handle_tables_get))
         .route(
@@ -279,6 +287,34 @@ fn setup_http_service(state: Arc<Database>) -> Router {
         .with_state(state)
 }
 
+fn parse_table_id(raw: &str) -> errors::Result<uuid::Uuid> {
+    match uuid::Uuid::parse_str(raw) {
+        Ok(id) => Ok(id),
+        Err(_) => Err(errors::DatabaseError::TableNotFound {
+            name: raw.to_owned(),
+        }),
+    }
+}
+
+fn parse_query_id(raw: &str) -> errors::Result<uuid::Uuid> {
+    match uuid::Uuid::parse_str(raw) {
+        Ok(id) => Ok(id),
+        Err(_) => {
+            Err(errors::DatabaseError::QueryNotFound { id: raw.to_owned() })
+        }
+    }
+}
+
+fn bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorDto {
+            message: msg.to_owned(),
+        }),
+    )
+        .into_response()
+}
+
 async fn handle_tables_get(
     State(db): State<Arc<Database>>,
 ) -> Json<Vec<ShallowTableDto>> {
@@ -296,8 +332,7 @@ async fn handle_table_get(
     State(db): State<Arc<Database>>,
     Path(table_id): Path<String>,
 ) -> errors::Result<Json<TableSchemaDto>> {
-    let id = uuid::Uuid::parse_str(&table_id)
-        .map_err(|_| DatabaseError::TableNotFound { name: table_id })?;
+    let id = parse_table_id(&table_id)?;
     let table = db.get_table_by_id(id)?;
     Ok(Json(TableSchemaDto::try_from(&*table)?))
 }
@@ -306,8 +341,7 @@ async fn handle_table_delete(
     State(db): State<Arc<Database>>,
     Path(table_id): Path<String>,
 ) -> errors::Result<StatusCode> {
-    let id = uuid::Uuid::parse_str(&table_id)
-        .map_err(|_| errors::DatabaseError::TableNotFound { name: table_id })?;
+    let id = parse_table_id(&table_id)?;
     db.delete_table(db.get_table_by_id(id)?).await?;
     Ok(StatusCode::OK)
 }
@@ -345,8 +379,7 @@ async fn handle_query_get(
     State(db): State<Arc<Database>>,
     Path(query_id): Path<String>,
 ) -> errors::Result<Json<QueryDto>> {
-    let id = uuid::Uuid::parse_str(&query_id)
-        .map_err(|_| DatabaseError::QueryNotFound { id: query_id })?;
+    let id = parse_query_id(&query_id)?;
     let query = db.executor.get_query(id).await?;
     let state = query.state().await;
 
@@ -390,8 +423,112 @@ async fn handle_query_post(
 async fn handle_result_get(
     State(db): State<Arc<Database>>,
     Path(query_id): Path<String>,
-) -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+    body: axum::body::Bytes,
+) -> Result<Json<Vec<QueryResultBatch>>, Response> {
+    let id = parse_query_id(&query_id)?;
+    let req = if body.is_empty() {
+        GetQueryResultRequestDto::default()
+    } else {
+        match Json::<GetQueryResultRequestDto>::from_bytes(&body) {
+            Ok(Json(req)) => req,
+            Err(err) => return Err(bad_request(&err.body_text())),
+        }
+    };
+    let limit = match req.row_limit {
+        Some(n) if n < 0 => return Err(bad_request("invalid rowLimit")),
+        Some(n) => n as usize,
+        None => usize::MAX,
+    };
+
+    let query = db.executor.get_query(id).await?;
+    let state = query.state().await;
+    let (files, schema) = match &state.result {
+        Some(res) if state.status == QueryStatus::Completed => {
+            (res.files.clone(), res.schema.clone())
+        }
+        _ => return Err(bad_request("query result is not available")),
+    };
+    let join_res = tokio::task::spawn_blocking(move || {
+        read_result_sync(&files, &schema, limit)
+    })
+    .await;
+    let batches = match join_res {
+        Ok(res) => res?,
+        Err(err) => {
+            return Err(DatabaseError::from(std::io::Error::other(err)).into());
+        }
+    };
+    drop(state);
+
+    if req.flush_result {
+        query.flush_result().await;
+    }
+    Ok(Json(batches))
+}
+
+fn read_result_sync(
+    files: &[std::path::PathBuf],
+    schema: &[storage::ColumnSchema],
+    limit: usize,
+) -> errors::Result<Vec<QueryResultBatch>> {
+    let mut cols = Vec::with_capacity(schema.len());
+    for col in schema {
+        cols.push(match col.ctype() {
+            storage::ColumnType::Int64 => ResultColumn::Int64(Vec::new()),
+            storage::ColumnType::VarChar => ResultColumn::Varchar(Vec::new()),
+            storage::ColumnType::Bool => ResultColumn::Bool(Vec::new()),
+        });
+    }
+
+    let mut count = 0usize;
+    for path in files {
+        if count >= limit {
+            break;
+        }
+        let reader = storage::DataFileReader::from_path(path)?;
+        for batch in reader.batches(storage::BATCH_SIZE) {
+            if count >= limit {
+                break;
+            }
+            let batch = batch?;
+            let batch_rows = batch.first().map_or(0, storage::Column::len);
+            let take = batch_rows.min(limit - count);
+            for (dst, src) in cols.iter_mut().zip(&batch) {
+                match (dst, src) {
+                    (ResultColumn::Int64(out), storage::Column::Int64(c)) => {
+                        for i in 0..take {
+                            out.push(c.get(i));
+                        }
+                    }
+                    (ResultColumn::Bool(out), storage::Column::Bool(c)) => {
+                        for i in 0..take {
+                            out.push(c.get(i));
+                        }
+                    }
+                    (
+                        ResultColumn::Varchar(out),
+                        storage::Column::VarChar(c),
+                    ) => {
+                        for i in 0..take {
+                            out.push(
+                                String::from_utf8_lossy(c.get(i)).into_owned(),
+                            );
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            count += take;
+        }
+    }
+
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![QueryResultBatch {
+        row_count: count as i32,
+        columns: cols,
+    }])
 }
 
 async fn handle_error_get(

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +25,6 @@ pub struct Table {
     data_dir: PathBuf,
     tmp_dir: PathBuf,
     data_dir_file: File,
-    tmp_dir_file: File,
     data_files: ArcSwap<Vec<PathBuf>>,
 }
 
@@ -62,7 +60,6 @@ impl Table {
         tokio::fs::create_dir_all(&tmp_dir).await?;
         tokio::fs::create_dir_all(&data_dir).await?;
         let data_dir_file = File::open(&data_dir).await?;
-        let tmp_dir_file = File::open(&tmp_dir).await?;
 
         Ok(Self {
             meta: pdb_proto::TableMeta {
@@ -75,7 +72,6 @@ impl Table {
             data_dir,
             tmp_dir,
             data_dir_file,
-            tmp_dir_file,
             data_files: ArcSwap::from_pointee(Vec::new()),
         })
     }
@@ -88,11 +84,10 @@ impl Table {
         let base_dir = registry_base_dir.join(TABLES_DIR).join(id.to_string());
         let data_dir = base_dir.join(TABLE_DATA_DIR);
         let tmp_dir = registry_base_dir.join(TMP_DIR);
-        let files = load_data_files(&data_dir).await?;
+        let files = Self::load_data_files(&data_dir).await?;
         tokio::fs::create_dir_all(&tmp_dir).await?;
         tokio::fs::create_dir_all(&data_dir).await?;
         let data_dir_file = File::open(&data_dir).await?;
-        let tmp_dir_file = File::open(&tmp_dir).await?;
 
         Ok(Self {
             meta,
@@ -101,7 +96,6 @@ impl Table {
             data_dir,
             tmp_dir,
             data_dir_file,
-            tmp_dir_file,
             data_files: ArcSwap::from_pointee(files),
         })
     }
@@ -182,8 +176,8 @@ impl Table {
         Ok(path)
     }
 
-    async fn load_data_files(&self) -> errors::Result<Vec<PathBuf>> {
-        let mut entries = match tokio::fs::read_dir(&self.data_dir).await {
+    async fn load_data_files(data_dir: &Path) -> errors::Result<Vec<PathBuf>> {
+        let mut entries = match tokio::fs::read_dir(data_dir).await {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(vec![]);
