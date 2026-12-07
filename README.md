@@ -15,7 +15,7 @@ cargo run -- stats resources/pan-tadeusz.isbd
 ## File format
 ```
 "ISDB"                      - 4 B               - magic
-n_parts                     - u32               - number of parts (batches)
+n_parts                     - u32               - number of parts
 n_cols                      - u32               - number of columns in each part
 schema                      - n_cols * u8       - column data types (1 = BOOL, 2 = INT64, 3 = VARCHAR)
 part_i: part * n_parts:
@@ -30,3 +30,6 @@ A batch is a set of columns: INT64 `Vec<i64>`, BOOL bitmap `Vec<u8>`, VARCHAR `d
 ## Future plans
 * Rework the src in Tokio to support parallel data fetching
 * Support different compression methods and encodings switchable per column by storing encoding information in ColumnSchema.
+* Compaction to improve performance on tables created from many small files.
+* fileregistry - a registry with all files in a table to make the compaction work.
+* File read cache.
